@@ -1,0 +1,43 @@
+[project]
+user_env = []
+session_timeout = 3600
+cache = false
+allow_origins = ["*"]
+
+[features]
+unsafe_allow_html = false
+latex = false
+edit_message = true
+
+[features.spontaneous_file_upload]
+    enabled = true
+    accept = [
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "text/csv",
+        "text/html",
+        "text/plain",
+        "text/markdown",
+        "image/png",
+        "image/jpeg",
+        "image/tiff",
+        "image/bmp",
+    ]
+    max_files = 5
+    max_size_mb = 200
+
+[features.audio]
+    enabled = false
+
+[features.mcp]
+    enabled = false
+
+[UI]
+name = "IDP Azure"
+cot = "full"
+confirm_new_chat = true
+
+[meta]
+generated_by = "2.10.1"
