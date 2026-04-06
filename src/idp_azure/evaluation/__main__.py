@@ -12,7 +12,6 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 
 # ---------------------------------------------------------------------------
@@ -188,10 +187,9 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(raw)
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    from idp_azure.shared.logging_config import configure_logging
+
+    configure_logging(fmt="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     if hasattr(args, "func"):
         args.func(args)

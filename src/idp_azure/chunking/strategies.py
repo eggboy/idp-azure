@@ -7,9 +7,13 @@ pipeline layer can remain generic.
 
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from chonkie import Pipeline
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Default configs per file extension
 _CONFIGS: dict[str, dict] = {
@@ -36,14 +40,30 @@ _CONFIGS: dict[str, dict] = {
 _DEFAULT_CONFIG = {"chunk_size": 512, "recipe": "markdown", "overlap": 64}
 
 
+@dataclass(frozen=True)
+class ChunkingConfig:
+    """Pipeline plus overlap/merge parameters returned by strategy selection."""
+
+    pipeline: Pipeline
+    overlap_size: int
+    min_chunk_tokens: int
+
+
 def get_chunking_config(file_path: Path) -> dict:
     """Return optimal Chonkie configuration for a given file type."""
     suffix = file_path.suffix.lower()
     return _CONFIGS.get(suffix, _DEFAULT_CONFIG)
 
 
-def create_pipeline_for_document(file_path: Path) -> Pipeline:
-    """Create a Chonkie pipeline tailored to the document type."""
+def create_pipeline_for_document(file_path: Path) -> ChunkingConfig:
+    """Create a Chonkie pipeline tailored to the document type.
+
+    The returned :class:`ChunkingConfig` contains the chunking pipeline
+    (without overlap) and the overlap/merge parameters.  Overlap is
+    applied by :func:`~idp_azure.chunking.pipeline.chunk_document` after
+    merging small chunks so that the ``OverlapRefinery`` never encounters
+    chunks smaller than ``context_size``.
+    """
     config = get_chunking_config(file_path)
 
     pipe = Pipeline().chunk_with(
@@ -60,8 +80,11 @@ def create_pipeline_for_document(file_path: Path) -> Pipeline:
             threshold=0.7,
         )
 
-    # Add overlap for context continuity
-    if config["overlap"] > 0:
-        pipe = pipe.refine_with("overlap", context_size=config["overlap"])
+    # Overlap is NOT added to the pipeline — it is applied after
+    # small-chunk merging in chunk_document().
 
-    return pipe
+    return ChunkingConfig(
+        pipeline=pipe,
+        overlap_size=config["overlap"],
+        min_chunk_tokens=config["overlap"],
+    )

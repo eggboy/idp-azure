@@ -44,11 +44,20 @@ The pipeline has **7 stages**. Each stage is a distinct bounded context with a c
                              │  page numbers via CU roles
                              │
                      ┌───────▼───────┐
+                     │   STAGE 2.6   │
+                     │   Speaker     │
+                     │   Notes (PPTX)│
+                     └───────┬───────┘
+                             │  extracts notes via
+                             │  python-pptx (local)
+                             │
+                     ┌───────▼───────┐
                      │   STAGE 3     │
                      │   Chunking    │
-                     │   (Chonkie)   │
+                     │  (page-first) │
                      └───────┬───────┘
-                             │  splits into semantic chunks
+                             │  splits by page markers,
+                             │  merges mid-sentence breaks
                              │
                      ┌───────▼───────┐
                      │   STAGE 4     │
@@ -195,45 +204,73 @@ file -> Content Understanding (text + tables + figure metadata)
 
 ---
 
-### Stage 3 -- Chunking
+### Stage 2.6 -- Speaker Notes Extraction (PPTX only)
 
-> **What:** Splits the extracted Markdown into semantically coherent, overlapping chunks optimized for retrieval.
+> **What:** Extracts speaker notes from PowerPoint presentations. CU and DI do not extract notes — they only process visible slide content. Notes are extracted locally using `python-pptx` with no API calls.
 
 | Aspect | Detail |
 |--------|--------|
-| **Code** | `chunking/pipeline.py`, `chunking/strategies.py` |
-| **Technology** | **Chonkie** (`chonkie[semantic]`) |
-| **Input** | Markdown string |
-| **Output** | List of `Chunk` domain objects (`id`, `text`, `token_count`) |
+| **Code** | `ingestion/speaker_notes.py` |
+| **Technology** | **python-pptx** (reads PPTX XML structure locally) |
+| **Input** | `.pptx` file path |
+| **Output** | List of `### Notes from Page N` formatted strings |
+| **Used For** | `.pptx` files only (notes are lost in PDF-from-PPT conversion) |
+
+**Why this matters for RAG:** Slides typically have terse bullet points while speaker notes contain the full explanation, context, and reasoning. For retrieval, notes often produce better answers than slide text alone.
+
+**How it integrates:** Notes are formatted with `### Notes from Page N` headings and appended to the `ExtractedDocument.image_descriptions` list. The existing content assembly module interleaves them at the correct page position, so each slide's chunk contains both the visible slide content and the presenter's notes.
+
+```
+.pptx file → python-pptx reads notesSlide XML → "### Notes from Page N"
+  → interleaved into full_content at page position → chunked with slide content
+```
+
+---
+
+### Stage 3 -- Chunking
+
+> **What:** Splits extracted Markdown into retrieval-optimized chunks using page markers as the primary split, with mid-sentence merge for report-style page breaks and overflow splitting for oversized pages.
+
+| Aspect | Detail |
+|--------|--------|
+| **Code** | `chunking/pipeline.py` |
+| **Technology** | Page-marker splitting + **Chonkie** `RecursiveChunker` (overflow only) |
+| **Input** | Markdown string (with `<!-- PageBreak -->` / `<!-- PageNumber="N" -->` markers from CU) |
+| **Output** | List of `Chunk` domain objects (`id`, `text`, `token_count`, `page_number`) |
 
 **Pipeline stages (in order):**
 
 ```
-Markdown
+Markdown (with CU page markers)
   │
   ▼
-RecursiveChunker (recipe="markdown")     ← respects headings, lists, code blocks
-  │
+Split by page markers               ← <!-- PageBreak --> / <!-- PageNumber="N" -->
+  │                                    (NOT by ## headings — CU renders PPT text
+  │                                     boxes as ## headings which would over-split)
   ▼
-SemanticChunker (threshold=0.7)          ← refines by semantic similarity
-  │
+Mid-sentence merge                   ← if page N ends without .!?: AND page N+1
+  │                                    starts lowercase → merge (report page breaks)
   ▼
-OverlapRefinery (context_size=64)        ← adds overlap for retrieval context
-  │
+Overflow split (RecursiveChunker)     ← only for blocks exceeding chunk_size (1024)
+  │                                    uses plain-text recipe, not markdown
   ▼
-List[Chunk]
+List[Chunk]                          ← each chunk carries page_number for citations
 ```
 
-**Per-format chunk configurations** (from `strategies.py`):
+**Why page-first, not heading-based:**
 
-| File Type | Chunk Size | Recipe | Overlap | Rationale |
-|-----------|-----------|--------|---------|-----------|
-| PDF, DOCX | 512 tokens | `markdown` | 64 | Respect document structure |
-| PPTX | 256 tokens | `markdown` | 32 | Per-slide, smaller units |
-| XLSX, CSV | 256 tokens | `markdown` | 32 | Table rows as units |
-| TXT | 512 tokens | `default` | 64 | No structure to preserve |
-| Markdown | 512 tokens | `markdown` | 64 | Native format |
-| Images | 1024 tokens | `default` | 0 | Vision output is typically one chunk |
+Azure Content Understanding renders each text box from PPT slides as a separate `##` heading in the markdown (e.g., `## Customer:`, `## Challenge:`). A heading-based chunker like `RecursiveChunker(recipe="markdown")` splits on every `##`, producing hundreds of micro-chunks (6–50 tokens each) from a 20-slide deck. The page-first approach treats each page/slide as a single chunk, keeping all content together regardless of `##` text-box headings.
+
+For report-style PDFs where paragraphs flow across page boundaries, the mid-sentence merge step detects when a page break cuts a paragraph (previous page ends without sentence-terminal punctuation + next page starts with a lowercase letter) and merges those pages back together. This is conservative — only mid-sentence breaks trigger merging, not topical relatedness.
+
+**Chunk sizing:**
+
+| Scenario | Handling |
+|----------|----------|
+| Page fits within `chunk_size` (1024 tokens) | One chunk per page |
+| Page exceeds `chunk_size` | Split with `RecursiveChunker` (plain-text recipe) |
+| Mid-sentence page break (reports) | Adjacent pages merged, then size-checked |
+| Slide-like pages (self-contained) | No merging — each page stays separate |
 
 ---
 
@@ -446,6 +483,7 @@ Writer Agent    ──► formats into a structured, cited response
 
 **Notes:**
 - Enrichment is **fail-safe** — on failure it falls back to raw chunks rather than aborting ingestion.
+- Chunk text is wrapped in `<document_chunk>` XML tags to prevent Azure OpenAI's content filter from misidentifying imperative business language (e.g., PPT slide text like "You must ensure...") as jailbreak attempts.  If the content filter still triggers, enrichment is silently skipped for that chunk.
 - Existing documents must be **re-ingested** to gain enrichment.
 - The hierarchical approach (summary → per-chunk context) keeps cost manageable versus sending the full document with every chunk.
 
@@ -462,7 +500,8 @@ Writer Agent    ──► formats into a structured, cited response
 | 2c. PDF rendering | PyMuPDF | `pymupdf` | PDF page -> PNG for Vision |
 | 2d. Figure triage | Azure Content Understanding | `azure-ai-contentunderstanding` | Figure classification (CHART/MERMAID/UNKNOWN) |
 | 2.5. Noise filtering | Azure Content Understanding | `azure-ai-contentunderstanding` | Paragraph role-based noise removal |
-| 3. Chunking | Chonkie | `chonkie[semantic]` | Markdown-aware semantic splitting |
+| 2.6. Speaker notes | python-pptx | `python-pptx` | PPTX speaker notes extraction (local, no API) |
+| 3. Chunking | Page-marker splitting + Chonkie | `chonkie` | Page-first chunking with overflow splitting |
 | 4. Embedding | Azure OpenAI | `openai` | `text-embedding-3-large` (3072d) |
 | 4. Indexing | Azure AI Search | `azure-search-documents` | Vector + BM25 hybrid index |
 | 5. Retrieval | Azure AI Search Agentic Retrieval | `azure-search-documents` (preview) | LLM-driven query planning |
@@ -694,13 +733,83 @@ curl -X DELETE http://localhost:8000/api/documents/report.pdf
 
 ### Agent Streaming (SSE)
 
-The `/api/agent` endpoint streams Server-Sent Events with three event types:
+The `/api/agent` endpoint streams Server-Sent Events with four event types:
 
 | Event | Payload | Description |
 |-------|---------|-------------|
+| `session` | `{"session_id": "…"}` | Always first — identifies the conversation session |
 | `token` | Raw text chunk | A piece of the response as it's generated |
 | `done` | `{"status": "complete"}` | The response is finished |
-| `error` | `{"error": "...", "detail": "..."}` | An error occurred |
+| `error` | `{"error": "…", "detail": "…"}` | An error occurred (`SessionExpired` when reusing a stale ID) |
+
+### Agent Session Lifecycle
+
+Multi-turn conversations are maintained through a server-side session model
+built on the **Microsoft Agent Framework**'s `AgentSession`. The backend
+owns the session; clients only hold a session ID.
+
+```
+ Frontend (Chainlit UI)                              Backend (/api/agent)
+ ─────────────────────                               ────────────────────
+
+ 1st message
+ ┌────────────────────────┐   POST /api/agent
+ │ { "question": "..." }  │ ──────────────────────►  No session_id →
+ └────────────────────────┘                          agent.create_session()
+                                                     Store in _AgentSessionStore
+                             ◄─── SSE event: session  {"session_id":"abc-123"}
+                             ◄─── SSE event: token    "Here is..."
+                             ◄─── SSE event: done
+
+ Store session_id="abc-123"
+ in cl.user_session
+
+ 2nd message
+ ┌───────────────────────────────────────────┐
+ │ { "question": "...", "session_id": "abc-123" } │
+ └───────────────────────────────────────────┘
+                                          ──►  Lookup in _AgentSessionStore
+                                               Found → reuse session (keeps
+                                               full conversation history)
+                             ◄─── SSE event: session  {"session_id":"abc-123"}
+                             ◄─── SSE event: token    ...
+                             ◄─── SSE event: done
+
+ After TTL expires (default 1 hour)
+ ┌───────────────────────────────────────────┐
+ │ { "question": "...", "session_id": "abc-123" } │
+ └───────────────────────────────────────────┘
+                                          ──►  Lookup → expired/evicted
+                             ◄─── SSE event: error
+                                  {"error":"SessionExpired","detail":"..."}
+
+ Clear stored session_id
+ Next message creates new session
+```
+
+**Key design decisions:**
+
+- **Server-owned sessions** — The `AgentSession` (from Microsoft Agent
+  Framework) holds the full conversation history (all prior turns, tool
+  calls, and responses). The frontend never stores message history; it
+  only stores the opaque `session_id` string.
+- **In-memory store with lazy TTL eviction** — `_AgentSessionStore`
+  (`app.py`) is a `dict[str, _SessionEntry]` that evicts entries on every
+  `get()`/`put()` call when `time.monotonic() - last_accessed > TTL`.
+  Each successful lookup refreshes `last_accessed`, so active
+  conversations never expire.
+- **Per-session locking** — Each session has an `asyncio.Lock()` to
+  serialise concurrent requests to the same session, preventing
+  interleaved agent runs.
+- **Graceful expiry handling** — When a session is expired, the backend
+  returns an SSE `error` event with `"SessionExpired"`. The frontend
+  clears its stored ID so the next message creates a fresh session.
+
+**Configuration:**
+
+| Variable | Default | Description |
+|---|---|---|
+| `AGENT_SESSION_TTL` | `3600` | Seconds of inactivity before a session is evicted |
 
 ---
 
@@ -753,7 +862,70 @@ AZURE_AI_PROJECT_ENDPOINT=https://your-project.services.ai.azure.com
 IDP_API_PORT=8000
 IDP_UI_PORT=8001
 # IDP_API_URL=http://localhost:8000  # overrides IDP_API_PORT if set
+
+# Agent session TTL (seconds of inactivity before session is evicted)
+AGENT_SESSION_TTL=3600
 ```
+
+---
+
+## Logging
+
+Application logs (`idp_azure.*`) and third-party / framework logs are
+separated so that turning on `DEBUG` doesn't flood the console with SDK
+transport noise.
+
+### Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `IDP_LOG_LEVEL` | `INFO` | Log level for **application** code (`idp_azure.*`). |
+| `IDP_LIB_LOG_LEVEL` | `WARNING` | Log level for **third-party** libraries (root logger). |
+| `IDP_LIB_LOG_SILENCE` | *(see below)* | Comma-separated logger names forced to `WARNING` even when `IDP_LIB_LOG_LEVEL` is lowered. Set to `""` to un-silence everything. |
+
+### Common recipes
+
+```bash
+# Normal development — only app DEBUG, libraries stay quiet
+IDP_LOG_LEVEL=DEBUG
+
+# Debug Azure SDK / OpenAI calls (transport noise auto-silenced)
+IDP_LOG_LEVEL=DEBUG IDP_LIB_LOG_LEVEL=DEBUG
+
+# Debug absolutely everything including httpx request/response headers
+IDP_LOG_LEVEL=DEBUG IDP_LIB_LOG_LEVEL=DEBUG IDP_LIB_LOG_SILENCE=""
+
+# Debug only OpenAI, silence Azure SDK
+IDP_LIB_LOG_LEVEL=DEBUG IDP_LIB_LOG_SILENCE="httpx,httpcore,urllib3,asyncio,watchfiles,opentelemetry,msal,azure"
+```
+
+### Default-silenced loggers
+
+When `IDP_LIB_LOG_LEVEL` is lowered to `DEBUG`, these loggers are kept at
+`WARNING` by default because they produce extreme noise:
+
+| Logger | What it emits at DEBUG |
+|---|---|
+| `httpx` / `httpcore` | Every outgoing HTTP request and response including headers |
+| `urllib3` | Connection pool lifecycle (open, close, reuse) |
+| `asyncio` | Event-loop internals, selector polls, task scheduling |
+| `msal` | Token cache lookups, OAuth2 handshake steps |
+| `watchfiles` | File-system change events (noisy in `--reload` mode) |
+| `opentelemetry` | Span export batching, internal SDK state |
+
+### Useful-for-debugging loggers (not silenced)
+
+These are **not** silenced by default — they produce actionable output when
+you set `IDP_LIB_LOG_LEVEL=DEBUG`:
+
+| Logger | What it emits at DEBUG |
+|---|---|
+| `azure` | Azure SDK pipeline — request policies, retry logic, auth flow (covers `azure-search-documents`, `azure-ai-documentintelligence`, `azure-ai-contentunderstanding`, `azure-identity`) |
+| `openai` | OpenAI SDK — request/response payloads for chat completions and embeddings |
+| `agent_framework` | Microsoft Agent Framework — workflow execution, tool dispatch, orchestration |
+| `chonkie` | Chunking library internals |
+| `uvicorn` | ASGI server startup, shutdown, lifespan events |
+| `fastapi` | Router registration, middleware chain |
 
 ---
 

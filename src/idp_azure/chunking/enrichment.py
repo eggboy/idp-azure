@@ -181,7 +181,7 @@ def generate_document_summary(
         model=deployment,
         messages=[
             {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Document text:\n\n{truncated}"},
+            {"role": "user", "content": f"<document>\n{truncated}\n</document>"},
         ],
         temperature=0.0,
         max_completion_tokens=300,
@@ -204,17 +204,32 @@ def _generate_single_context(
     examples (built once by ``generate_chunk_contexts``).  Only the chunk
     text varies per call, so Azure OpenAI's automatic prompt caching can
     reuse the cached prefix for all chunks within the same document.
+
+    Chunk text is wrapped in a data envelope to signal to Azure OpenAI's
+    content filter that the text is document data, not user instructions.
     """
-    response = client.chat.completions.create(
-        model=deployment,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": chunk_text},
-        ],
-        temperature=0.0,
-        max_completion_tokens=200,
-    )
-    return (response.choices[0].message.content or "").strip()
+    # Wrap in XML-style tags to reduce jailbreak false positives from
+    # imperative business language in slides/reports.
+    wrapped = f"<document_chunk>\n{chunk_text}\n</document_chunk>"
+
+    try:
+        response = client.chat.completions.create(
+            model=deployment,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": wrapped},
+            ],
+            temperature=0.0,
+            max_completion_tokens=200,
+        )
+        return (response.choices[0].message.content or "").strip()
+    except Exception as exc:
+        # Content filter violations (jailbreak, etc.) should not crash
+        # the pipeline — skip enrichment for this chunk.
+        if "content_filter" in str(exc) or "content_management_policy" in str(exc):
+            logger.warning("Content filter triggered for chunk, skipping enrichment: %s", exc)
+            return ""
+        raise
 
 
 def generate_chunk_contexts(

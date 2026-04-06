@@ -130,13 +130,16 @@ class TestExtractedDocument:
         )
         doc = ExtractedDocument(
             metadata=meta,
-            markdown="# Title",
-            image_descriptions=["A bar chart showing Q3 revenue"],
+            markdown="# Title\n\n<!-- PageBreak -->\n\nPage 2 text",
+            image_descriptions=["### Figure from Page 1\n\nA bar chart showing Q3 revenue"],
         )
         content = doc.full_content
         assert "# Title" in content
-        assert "Extracted Image Descriptions" in content
         assert "A bar chart showing Q3 revenue" in content
+        # Image description should be interleaved near page 1, not appended
+        idx_chart = content.index("A bar chart")
+        idx_break = content.index("<!-- PageBreak -->")
+        assert idx_chart < idx_break
 
 
 class TestRetrievalResult:

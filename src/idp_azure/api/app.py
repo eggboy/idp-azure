@@ -28,6 +28,7 @@ from idp_azure.domain.exceptions import (
     RetrievalError,
     UnsupportedFileTypeError,
 )
+from idp_azure.shared.logging_config import configure_logging
 
 load_dotenv()
 
@@ -79,19 +80,12 @@ class _AgentSessionStore:
         import time
 
         now = time.monotonic()
-        expired = [
-            sid
-            for sid, entry in self._sessions.items()
-            if now - entry.last_accessed > self._ttl
-        ]
+        expired = [sid for sid, entry in self._sessions.items() if now - entry.last_accessed > self._ttl]
         for sid in expired:
             del self._sessions[sid]
 
 
-logging.basicConfig(
-    level=getattr(logging, os.getenv("IDP_LOG_LEVEL", "INFO").upper(), logging.INFO),
-    format="%(levelname)s:%(name)s: %(message)s",
-)
+configure_logging()
 logger = logging.getLogger(__name__)
 
 

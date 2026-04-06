@@ -10,7 +10,7 @@ if [[ -f .env ]]; then
 fi
 
 PORT="${IDP_API_PORT:-8000}"
-IDP_LOG_LEVEL=debug
+export IDP_LOG_LEVEL="${IDP_LOG_LEVEL:-debug}"
 
 echo "Starting backend on port ${PORT} …"
 exec uv run uvicorn idp_azure.api.app:app --host 127.0.0.1 --port "$PORT" --reload

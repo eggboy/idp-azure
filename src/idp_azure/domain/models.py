@@ -103,12 +103,16 @@ class ExtractedDocument(BaseModel):
 
     @property
     def full_content(self) -> str:
-        """Combine structural markdown with any image descriptions."""
-        parts = [self.markdown]
+        """Combine structural markdown with any image descriptions.
+
+        Image descriptions are interleaved at their page positions so
+        the chunker keeps them near their surrounding text context.
+        """
+        from idp_azure.shared.content_assembly import interleave_image_descriptions
+
         if self.image_descriptions:
-            parts.append("\n\n## Extracted Image Descriptions\n")
-            parts.extend(self.image_descriptions)
-        return "\n\n".join(parts)
+            return interleave_image_descriptions(self.markdown, self.image_descriptions)
+        return self.markdown
 
 
 class RetrievalResult(BaseModel):

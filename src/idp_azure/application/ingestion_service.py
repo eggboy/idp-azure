@@ -11,8 +11,7 @@ import os
 from typing import TYPE_CHECKING
 
 from idp_azure.chunking.noise import remove_noise
-from idp_azure.chunking.pipeline import chunk_document
-from idp_azure.chunking.strategies import create_pipeline_for_document
+from idp_azure.chunking.pipeline import chunk_document_by_page
 from idp_azure.config import Settings, get_settings
 from idp_azure.domain.exceptions import IngestionError
 from idp_azure.domain.models import ExtractedDocument
@@ -27,6 +26,7 @@ from idp_azure.ingestion.figure_triage import (
     triage_figures,
 )
 from idp_azure.ingestion.router import SUPPORTED_EXTENSIONS, ingest_document, validate_file
+from idp_azure.ingestion.speaker_notes import extract_speaker_notes
 from idp_azure.ingestion.vision import (
     analyze_image_with_vision,
     create_openai_client,
@@ -99,6 +99,11 @@ class IngestionService:
         else:
             doc, document_content = self._extract_standard(file_path, metadata, analyzer_id)
 
+        # Extract speaker notes from .pptx files (not available via CU/DI)
+        speaker_notes = extract_speaker_notes(file_path)
+        if speaker_notes:
+            doc.image_descriptions.extend(speaker_notes)
+
         # Denoise — remove headers/footers/page numbers
         _progress("denoising", f"Filtering noise from {metadata.file_name}…")
         doc.markdown = remove_noise(doc.markdown, document_content)
@@ -107,12 +112,13 @@ class IngestionService:
         full_content = doc.full_content
         logger.info("Extracted %d characters of content", len(full_content))
 
-        # Chunk
+        # Chunk — unified page-first pipeline for all document types.
+        # Splits on page markers, merges mid-sentence page breaks,
+        # and only uses RecursiveChunker for oversized page blocks.
         _progress("chunking", f"Chunking {len(full_content):,} characters…")
-        pipeline = create_pipeline_for_document(file_path)
-        chunks = chunk_document(
-            pipeline,
+        chunks = chunk_document_by_page(
             full_content,
+            chunk_size=1024,
             source_file=metadata.file_name,
             file_type=metadata.file_type.value,
         )
